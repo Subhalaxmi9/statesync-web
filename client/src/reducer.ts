@@ -7,7 +7,16 @@ export const initialState: DashboardState = {
   selectedWidgetId: null,
   draftNote: '',
   publishPending: false,
+  view: 'canvas',
+  role: 'editor',
+  growthPct: 10,
 };
+
+// A temporary calculation: derived from state, never stored
+export function computeEstimate(s: DashboardState) {
+  const base = s.widgets.reduce((sum, w) => sum + (w.value ?? 0), 0);
+  return { base, total: base * (1 + s.growthPct / 100) };
+}
 
 export function applyEvent(s: DashboardState, e: AppEvent): DashboardState {
   switch (e.type) {
@@ -24,10 +33,23 @@ export function applyEvent(s: DashboardState, e: AppEvent): DashboardState {
       };
     case 'WIDGET_SELECTED':
       return { ...s, selectedWidgetId: e.payload.id };
+    case 'WIDGET_VALUE_EDITED':
+      return {
+        ...s,
+        widgets: s.widgets.map((w) =>
+          w.id === e.payload.id ? { ...w, value: e.payload.value } : w
+        ),
+      };
     case 'NAME_EDITED':
       return { ...s, name: e.payload.name };
     case 'NOTE_EDITED':
       return { ...s, draftNote: e.payload.text };
+    case 'ASSUMPTION_EDITED':
+      return { ...s, growthPct: e.payload.growthPct };
+    case 'VIEW_CHANGED':
+      return { ...s, view: e.payload.view };
+    case 'ROLE_CHANGED':
+      return { ...s, role: e.payload.role };
     case 'PUBLISH_STARTED':
       return { ...s, publishPending: true };
     case 'PUBLISH_CANCELLED':

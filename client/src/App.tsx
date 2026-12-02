@@ -7,13 +7,15 @@ import {
 } from "react";
 import { nanoid } from "nanoid";
 import { useStore } from "./store";
-import { applyEvent, initialState } from "./reducer";
+import { applyEvent, computeEstimate, initialState } from "./reducer";
 import { detectConflicts, type Conflict } from "./conflicts";
 import type {
   AppEvent,
   DashboardState,
   ResumeInfo,
+  Role,
   Stage,
+  View,
   Widget,
   WidgetType,
 } from "./types";
@@ -30,6 +32,25 @@ const KIND_LABEL: Record<WidgetType, string> = {
   table: "Table",
   kpi: "KPI",
 };
+const VIEWS: { id: View; label: string }[] = [
+  { id: "canvas", label: "Canvas" },
+  { id: "preview", label: "Preview" },
+  { id: "settings", label: "Settings" },
+];
+const ROLES: { id: Role; label: string; desc: string }[] = [
+  {
+    id: "editor",
+    label: "Editor",
+    desc: "Edit the dashboard, add and remove widgets, change values and publish.",
+  },
+  {
+    id: "viewer",
+    label: "Viewer",
+    desc: "Look around, select widgets and switch views. Editing and publishing are turned off.",
+  },
+];
+
+const NO_EDIT = "Viewers can't make changes. Switch to Editor in Settings.";
 
 const DEVICE_COLORS = [
   "#3d4bff",
@@ -52,6 +73,7 @@ const ICONS = {
   chart: "M3 3v18h18M7 14v4M12 9v9M17 5v13",
   table: "M3 5h18v14H3zM3 10h18M9 10v9",
   kpi: "M3 17l6-6 4 4 8-8M15 7h6v6",
+  lock: "M7 11V8a5 5 0 0 1 10 0v3M5 11h14v10H5z",
 } as const;
 type IconName = keyof typeof ICONS;
 
@@ -100,6 +122,14 @@ function seeded(id: string) {
   };
 }
 
+function randomValue() {
+  return Math.round((10 + Math.random() * 90) * 10) / 10;
+}
+
+function toNumber(v: string, min = 0, max = 1_000_000) {
+  const n = Number(v.replace(/[^0-9.-]/g, ""));
+  return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : 0;
+}
 function describeEvent(e: AppEvent): string {
   switch (e.type) {
     case "NAME_EDITED":
@@ -114,6 +144,14 @@ function describeEvent(e: AppEvent): string {
       return "Removed a widget";
     case "WIDGET_SELECTED":
       return e.payload.id ? "Selected a widget" : "Cleared the selection";
+    case "WIDGET_VALUE_EDITED":
+      return `Set a widget value to ${e.payload.value}`;
+    case "ASSUMPTION_EDITED":
+      return `Set growth to ${e.payload.growthPct}%`;
+    case "VIEW_CHANGED":
+      return `Opened ${e.payload.view}`;
+    case "ROLE_CHANGED":
+      return `Switched role to ${e.payload.role}`;
     case "PUBLISH_STARTED":
       return "Started publishing";
     case "PUBLISH_CANCELLED":
@@ -133,6 +171,8 @@ function SyncedField({
   multiline,
   className,
   label,
+  readOnly,
+  numeric,
 }: {
   id: string;
   value: string;
@@ -140,6 +180,8 @@ function SyncedField({
   multiline?: boolean;
   className?: string;
   label?: string;
+  readOnly?: boolean;
+  numeric?: boolean;
 }) {
   const [draft, setDraft] = useState<string | null>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -170,6 +212,7 @@ function SyncedField({
       aria-label={label}
       value={shown}
       rows={3}
+      readOnly={readOnly}
       onChange={(e) => change(e.target.value)}
       onBlur={onBlur}
     />
@@ -179,6 +222,8 @@ function SyncedField({
       className={className}
       aria-label={label}
       value={shown}
+      readOnly={readOnly}
+      inputMode={numeric ? "decimal" : undefined}
       onChange={(e) => change(e.target.value)}
       onBlur={onBlur}
     />
@@ -366,14 +411,18 @@ function ResumeBanner({
   onDismiss: () => void;
 }) {
   const selected = state.widgets.find((w) => w.id === state.selectedWidgetId);
+  const { total } = computeEstimate(state);
   const chips = [
+    `View: ${state.view}`,
     `Stage: ${state.stage}`,
     `${state.widgets.length} widget${state.widgets.length === 1 ? "" : "s"}`,
     selected ? `Selected: ${selected.title}` : null,
+    state.widgets.length > 0 ? `Estimated total ${total.toFixed(1)}k` : null,
     state.draftNote
       ? `Unsaved note, ${state.draftNote.length} characters`
       : null,
     state.publishPending ? "Publish waiting for confirmation" : null,
+    `Role: ${state.role}`,
   ].filter(Boolean) as string[];
 
   return (
@@ -528,9 +577,13 @@ function DebugPanel({ events }: { events: AppEvent[] }) {
         <pre className="json">
           {JSON.stringify(
             {
+              view: replayed.view,
+              role: replayed.role,
               name: replayed.name,
               stage: replayed.stage,
-              widgets: replayed.widgets.map((w) => w.title),
+              widgets: replayed.widgets.map((w) => `${w.title} = ${w.value ?? 0}`),
+              growthPct: replayed.growthPct,
+              estimatedTotal: Number(computeEstimate(replayed).total.toFixed(1)),
               selected: replayed.selectedWidgetId,
               note: replayed.draftNote,
               publishPending: replayed.publishPending,
@@ -615,6 +668,8 @@ export default function App() {
 
   const pendingCount = events.filter((e) => e.serverSeq === undefined).length;
   const currentStage = STAGES.findIndex((s) => s.id === state.stage);
+  const can = state.role === "editor";
+  const { base, total } = computeEstimate(state);
 
   const pillTone = !online ? "bad" : pendingCount > 0 ? "warn" : "ok";
   const pillText = !online
@@ -631,6 +686,7 @@ export default function App() {
         id: nanoid(5),
         type: t,
         title: `${t} #${state.widgets.length + 1}`,
+        value: randomValue(),
       },
     });
 
@@ -640,6 +696,12 @@ export default function App() {
       dispatch("NOTE_EDITED", { text: c.loserValue });
     else if (c.field === "stage")
       dispatch("STAGE_CHANGED", { stage: c.loserValue as Stage });
+    else if (c.field === "growth")
+      dispatch("ASSUMPTION_EDITED", { growthPct: Number(c.loserValue) });
+    else if (c.field === "role")
+      dispatch("ROLE_CHANGED", { role: c.loserValue as Role });
+    else if (c.field.startsWith("value:") && c.ref)
+      dispatch("WIDGET_VALUE_EDITED", { id: c.ref, value: Number(c.loserValue) });
     else if (c.field === "publish") {
       if (c.loserValue === "started") dispatch("PUBLISH_STARTED", {});
       else dispatch("PUBLISH_CANCELLED", {});
@@ -696,6 +758,9 @@ export default function App() {
           <span className="switch-track" />
           Simulate offline
         </button>
+        <div className="device">
+          Role <code>{state.role}</code>
+        </div>
         <div className="device" title={deviceId}>
           <i className="swatch" style={{ background: colorOf(deviceId) }} />
           This device <code>{deviceId.slice(-4)}</code>
@@ -719,168 +784,362 @@ export default function App() {
             />
           )}
 
-          <SyncedField
-            id="field-name"
-            className="title-input"
-            label="Dashboard name"
-            value={state.name}
-            onCommit={(v) => dispatch("NAME_EDITED", { name: v })}
-          />
+          <div className="tabs" role="tablist" aria-label="Views">
+            {VIEWS.map((v) => (
+              <button
+                key={v.id}
+                role="tab"
+                className="tab"
+                aria-selected={state.view === v.id}
+                onClick={() => dispatch("VIEW_CHANGED", { view: v.id })}
+              >
+                {v.label}
+              </button>
+            ))}
+          </div>
 
-          <ol className="stepper" aria-label="Workflow stage">
-            {STAGES.map((s, i) => {
-              const status =
-                i < currentStage ? "done" : i === currentStage ? "current" : "todo";
-              return (
-                <li key={s.id} className={`step ${status}`}>
-                  <button
-                    onClick={() => dispatch("STAGE_CHANGED", { stage: s.id })}
-                    aria-current={status === "current" ? "step" : undefined}
-                  >
-                    <span className="step-n">
-                      {status === "done" ? <Icon name="check" size={14} /> : i + 1}
-                    </span>
-                    <span className="step-label">{s.label}</span>
-                  </button>
-                  {i < STAGES.length - 1 && (
-                    <span
-                      className={`step-line ${i < currentStage ? "filled" : ""}`}
-                    />
-                  )}
-                </li>
-              );
-            })}
-          </ol>
-
-          <section className="canvas">
-            <div className="canvas-head">
-              <h3>
-                Canvas
-                <span className="hint">
-                  {state.widgets.length} widget
-                  {state.widgets.length === 1 ? "" : "s"}
-                </span>
-              </h3>
-              <div className="add-row">
-                {TYPES.map((t) => (
-                  <button
-                    key={t}
-                    className="btn small"
-                    onClick={() => addWidget(t)}
-                  >
-                    <Icon name="plus" size={14} />
-                    {KIND_LABEL[t]}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div className="widgets">
-              {state.widgets.length === 0 && (
-                <div className="empty">
-                  <b>Your canvas is empty</b>
-                  Add a chart, table or KPI to start building.
+          {/* ---------- Canvas view ---------- */}
+          {state.view === "canvas" && (
+            <>
+              {!can && (
+                <div className="banner info" role="status">
+                  <span className="b-icon">
+                    <Icon name="lock" size={14} />
+                  </span>
+                  <span>
+                    View only. Your role is Viewer, so editing and publishing
+                    are turned off. Change the role in Settings.
+                  </span>
                 </div>
               )}
-              {state.widgets.map((w) => (
-                <div
-                  key={w.id}
-                  id={"widget-" + w.id}
-                  className={`tile ${state.selectedWidgetId === w.id ? "selected" : ""}`}
-                  role="button"
-                  tabIndex={0}
-                  aria-pressed={state.selectedWidgetId === w.id}
-                  onClick={() => dispatch("WIDGET_SELECTED", { id: w.id })}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" || e.key === " ") {
-                      e.preventDefault();
-                      dispatch("WIDGET_SELECTED", { id: w.id });
-                    }
-                  }}
-                >
-                  <div className="tile-head">
-                    <div>
-                      <div className="tile-title">{w.title}</div>
-                      <div className="tile-kind">
-                        <Icon name={w.type} size={13} />
-                        {KIND_LABEL[w.type]}
-                      </div>
+
+              <SyncedField
+                id="field-name"
+                className="title-input"
+                label="Dashboard name"
+                readOnly={!can}
+                value={state.name}
+                onCommit={(v) => dispatch("NAME_EDITED", { name: v })}
+              />
+
+              <ol className="stepper" aria-label="Workflow stage">
+                {STAGES.map((s, i) => {
+                  const status =
+                    i < currentStage
+                      ? "done"
+                      : i === currentStage
+                        ? "current"
+                        : "todo";
+                  return (
+                    <li key={s.id} className={`step ${status}`}>
+                      <button
+                        disabled={!can}
+                        title={can ? undefined : NO_EDIT}
+                        onClick={() =>
+                          dispatch("STAGE_CHANGED", { stage: s.id })
+                        }
+                        aria-current={status === "current" ? "step" : undefined}
+                      >
+                        <span className="step-n">
+                          {status === "done" ? (
+                            <Icon name="check" size={14} />
+                          ) : (
+                            i + 1
+                          )}
+                        </span>
+                        <span className="step-label">{s.label}</span>
+                      </button>
+                      {i < STAGES.length - 1 && (
+                        <span
+                          className={`step-line ${i < currentStage ? "filled" : ""}`}
+                        />
+                      )}
+                    </li>
+                  );
+                })}
+              </ol>
+
+              <section className="canvas">
+                <div className="canvas-head">
+                  <h3>
+                    Canvas
+                    <span className="hint">
+                      {state.widgets.length} widget
+                      {state.widgets.length === 1 ? "" : "s"}
+                    </span>
+                  </h3>
+                  <div className="add-row">
+                    {TYPES.map((t) => (
+                      <button
+                        key={t}
+                        className="btn small"
+                        disabled={!can}
+                        title={can ? undefined : NO_EDIT}
+                        onClick={() => addWidget(t)}
+                      >
+                        <Icon name="plus" size={14} />
+                        {KIND_LABEL[t]}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="widgets">
+                  {state.widgets.length === 0 && (
+                    <div className="empty">
+                      <b>Your canvas is empty</b>
+                      Add a chart, table or KPI to start building.
                     </div>
-                    <button
-                      className="icon-btn"
-                      aria-label={`Remove ${w.title}`}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        dispatch("WIDGET_REMOVED", { id: w.id });
+                  )}
+                  {state.widgets.map((w) => (
+                    <div
+                      key={w.id}
+                      id={"widget-" + w.id}
+                      className={`tile ${state.selectedWidgetId === w.id ? "selected" : ""}`}
+                      role="button"
+                      tabIndex={0}
+                      aria-pressed={state.selectedWidgetId === w.id}
+                      onClick={() => dispatch("WIDGET_SELECTED", { id: w.id })}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          dispatch("WIDGET_SELECTED", { id: w.id });
+                        }
                       }}
                     >
-                      <Icon name="x" size={14} />
-                    </button>
-                  </div>
-                  <WidgetPreview widget={w} />
+                      <div className="tile-head">
+                        <div>
+                          <div className="tile-title">{w.title}</div>
+                          <div className="tile-kind">
+                            <Icon name={w.type} size={13} />
+                            {KIND_LABEL[w.type]}
+                          </div>
+                        </div>
+                        {can && (
+                          <button
+                            className="icon-btn"
+                            aria-label={`Remove ${w.title}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              dispatch("WIDGET_REMOVED", { id: w.id });
+                            }}
+                          >
+                            <Icon name="x" size={14} />
+                          </button>
+                        )}
+                      </div>
+                      <WidgetPreview widget={w} />
+                      <div
+                        className="tile-value"
+                        onClick={(e) => e.stopPropagation()}
+                        onKeyDown={(e) => e.stopPropagation()}
+                      >
+                        Value
+                        <SyncedField
+                          id={`value-${w.id}`}
+                          className="num-input"
+                          label={`Value of ${w.title}`}
+                          numeric
+                          readOnly={!can}
+                          value={String(w.value ?? 0)}
+                          onCommit={(v) =>
+                            dispatch("WIDGET_VALUE_EDITED", {
+                              id: w.id,
+                              value: toNumber(v),
+                            })
+                          }
+                        />
+                        k
+                      </div>
+                    </div>
+                  ))}
                 </div>
-              ))}
+              </section>
+
+              <section className="panel estimate">
+                <div>
+                  <div className="hint">
+                    Estimated total, recalculated from the event log
+                  </div>
+                  <div className="estimate-num">{total.toFixed(1)}k</div>
+                  <div className="hint">
+                    {base.toFixed(1)}k across {state.widgets.length} widget
+                    {state.widgets.length === 1 ? "" : "s"}, plus{" "}
+                    {state.growthPct}% growth
+                  </div>
+                </div>
+                <label className="growth">
+                  Growth assumption (%)
+                  <SyncedField
+                    id="field-growth"
+                    className="num-input"
+                    label="Growth assumption in percent"
+                    numeric
+                    readOnly={!can}
+                    value={String(state.growthPct)}
+                    onCommit={(v) =>
+                      dispatch("ASSUMPTION_EDITED", {
+                        growthPct: toNumber(v, -100, 1000),
+                      })
+                    }
+                  />
+                </label>
+              </section>
+
+              <div className="pair">
+                <section className="panel">
+                  <div className="panel-head">
+                    <h3>Draft note</h3>
+                    <span className="hint">Unsaved work, synced as you type</span>
+                  </div>
+                  <SyncedField
+                    id="field-note"
+                    className="note-input"
+                    label="Draft note"
+                    multiline
+                    readOnly={!can}
+                    value={state.draftNote}
+                    onCommit={(v) => dispatch("NOTE_EDITED", { text: v })}
+                  />
+                </section>
+
+                <section className="panel publish-panel">
+                  <div className="panel-head">
+                    <h3>Publish</h3>
+                  </div>
+                  {state.publishPending ? (
+                    <>
+                      <p className="publish-state">
+                        <span className="dot pulse" />
+                        Waiting for confirmation
+                      </p>
+                      <p className="hint">
+                        This action is half done. Any device can pick it up.
+                      </p>
+                      <button
+                        className="btn"
+                        disabled={!can}
+                        title={can ? undefined : NO_EDIT}
+                        onClick={() => dispatch("PUBLISH_CANCELLED", {})}
+                      >
+                        Cancel publish
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <p className="hint">
+                        Start a publish, then switch devices to see a
+                        half-finished action survive.
+                      </p>
+                      <button
+                        className="btn primary"
+                        disabled={!can}
+                        title={can ? undefined : NO_EDIT}
+                        onClick={() => dispatch("PUBLISH_STARTED", {})}
+                      >
+                        Start publish
+                      </button>
+                    </>
+                  )}
+                </section>
+              </div>
+            </>
+          )}
+
+          {/* ---------- Preview view ---------- */}
+          {state.view === "preview" && (
+            <section className="report">
+              <h2 className="report-title">
+                {state.name || "Untitled dashboard"}
+              </h2>
+              <p className="hint">
+                Stage: {state.stage}. A read-only look at the dashboard as it
+                stands now.
+              </p>
+              <div className="report-total">
+                <span className="estimate-num">{total.toFixed(1)}k</span>
+                <span className="hint">
+                  estimated total, {base.toFixed(1)}k plus {state.growthPct}%
+                  growth
+                </span>
+              </div>
+              <div className="widgets">
+                {state.widgets.length === 0 && (
+                  <div className="empty">
+                    <b>Nothing to preview yet</b>
+                    Add widgets on the Canvas tab and they appear here.
+                  </div>
+                )}
+                {state.widgets.map((w) => (
+                  <div key={w.id} className="tile static">
+                    <div className="tile-head">
+                      <div>
+                        <div className="tile-title">{w.title}</div>
+                        <div className="tile-kind">
+                          <Icon name={w.type} size={13} />
+                          {KIND_LABEL[w.type]}
+                        </div>
+                      </div>
+                    </div>
+                    <WidgetPreview widget={w} />
+                    <div className="tile-static-value">
+                      {(w.value ?? 0).toFixed(1)}k
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
+
+          {/* ---------- Settings view ---------- */}
+          {state.view === "settings" && (
+            <div className="stack">
+              <section className="panel">
+                <div className="panel-head">
+                  <h3>Your role</h3>
+                </div>
+                <p className="hint">
+                  Roles control what you can change. The role is part of your
+                  session, so it follows you to every device. In a production
+                  app it would come from your sign-in.
+                </p>
+                <div className="roles">
+                  {ROLES.map((r) => (
+                    <button
+                      key={r.id}
+                      className="role"
+                      aria-pressed={state.role === r.id}
+                      onClick={() => dispatch("ROLE_CHANGED", { role: r.id })}
+                    >
+                      <b>{r.label}</b>
+                      <span>{r.desc}</span>
+                    </button>
+                  ))}
+                </div>
+              </section>
+
+              <section className="panel">
+                <div className="panel-head">
+                  <h3>This device</h3>
+                </div>
+                <p className="hint">
+                  Device {deviceId}. {events.length} events stored locally,{" "}
+                  {pendingCount} waiting to sync.
+                </p>
+              </section>
             </div>
-          </section>
-
-          <div className="pair">
-            <section className="panel">
-              <div className="panel-head">
-                <h3>Draft note</h3>
-                <span className="hint">Unsaved work, synced as you type</span>
-              </div>
-              <SyncedField
-                id="field-note"
-                className="note-input"
-                label="Draft note"
-                multiline
-                value={state.draftNote}
-                onCommit={(v) => dispatch("NOTE_EDITED", { text: v })}
-              />
-            </section>
-
-            <section className="panel publish-panel">
-              <div className="panel-head">
-                <h3>Publish</h3>
-              </div>
-              {state.publishPending ? (
-                <>
-                  <p className="publish-state">
-                    <span className="dot pulse" />
-                    Waiting for confirmation
-                  </p>
-                  <p className="hint">
-                    This action is half done. Any device can pick it up.
-                  </p>
-                  <button
-                    className="btn"
-                    onClick={() => dispatch("PUBLISH_CANCELLED", {})}
-                  >
-                    Cancel publish
-                  </button>
-                </>
-              ) : (
-                <>
-                  <p className="hint">
-                    Start a publish, then switch devices to see a half-finished
-                    action survive.
-                  </p>
-                  <button
-                    className="btn primary"
-                    onClick={() => dispatch("PUBLISH_STARTED", {})}
-                  >
-                    Start publish
-                  </button>
-                </>
-              )}
-            </section>
-          </div>
+          )}
         </main>
 
         <aside className="rail">
           <Activity events={events} deviceId={deviceId} colorOf={colorOf} />
           <DebugPanel events={events} />
-          <button className="btn danger-ghost" onClick={reset}>
+          <button
+            className="btn danger-ghost"
+            onClick={reset}
+            disabled={!can}
+            title={can ? undefined : NO_EDIT}
+          >
             Reset everything (all devices)
           </button>
         </aside>

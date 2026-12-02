@@ -4,13 +4,16 @@ export interface Conflict {
   id: string;
   field: string;
   label: string;
+  ref?: string;
   loserDevice: string;
   loserValue: string;
   winnerDevice: string;
   winnerValue: string;
 }
 
-function describe(e: AppEvent): { field: string; label: string; value: string } | null {
+function describe(
+  e: AppEvent
+): { field: string; label: string; value: string; ref?: string } | null {
   switch (e.type) {
     case 'NAME_EDITED':
       return { field: 'name', label: 'Dashboard name', value: e.payload.name };
@@ -22,8 +25,23 @@ function describe(e: AppEvent): { field: string; label: string; value: string } 
       return { field: 'publish', label: 'Publish action', value: 'started' };
     case 'PUBLISH_CANCELLED':
       return { field: 'publish', label: 'Publish action', value: 'cancelled' };
+    case 'ASSUMPTION_EDITED':
+      return {
+        field: 'growth',
+        label: 'Growth assumption',
+        value: String(e.payload.growthPct),
+      };
+    case 'ROLE_CHANGED':
+      return { field: 'role', label: 'Role', value: e.payload.role };
+    case 'WIDGET_VALUE_EDITED':
+      return {
+        field: `value:${e.payload.id}`,
+        label: 'Widget value',
+        value: String(e.payload.value),
+        ref: e.payload.id,
+      };
     default:
-      return null;
+      return null; // navigation, selection and widget add/remove never conflict
   }
 }
 
@@ -54,6 +72,7 @@ export function detectConflicts(events: AppEvent[]): Conflict[] {
         id: e.id,
         field: d.field,
         label: d.label,
+        ref: d.ref,
         loserDevice: prev.deviceId,
         loserValue: prevInfo.value,
         winnerDevice: e.deviceId,
